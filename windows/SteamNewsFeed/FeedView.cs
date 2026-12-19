@@ -38,7 +38,7 @@ public sealed class FeedView : Grid
 	{
 		_main = main;
 		// 右边和下边留几像素给窗口自己：WebView2 是单独的子窗口，会把鼠标抢走，贴边的话窗口右边、下边就拖不动改大小了
-		_web = new WebView2 { Visibility = Visibility.Hidden, Margin = new Thickness(0, 0, 6, 6) };
+		_web = new WebView2 { Visibility = Visibility.Hidden, Margin = new Thickness(0, 0, 6, 6), DefaultBackgroundColor = System.Drawing.Color.Transparent };
 		_message = new TextBlock
 		{
 			Text = "正在加载…",
@@ -131,6 +131,19 @@ public sealed class FeedView : Grid
 	}
 
 	public void PostTheme() => Post(new JObject { ["event"] = "theme", ["theme"] = Dark() ? "dark" : "light", ["accent"] = AccentHex() });
+
+	/// <summary>缩放或分辨率变化后重新确认 WebView2 透明背景，避免子窗口渲染表面回退成实色挡住亚克力。</summary>
+	public void RefreshTransparency()
+	{
+		try
+		{
+			_web.DefaultBackgroundColor = System.Drawing.Color.FromArgb(0, 0, 0, 0);
+			_web.DefaultBackgroundColor = System.Drawing.Color.Transparent;
+		}
+		catch
+		{
+		}
+	}
 
 	public void PostStatus() => Post(new JObject { ["event"] = "status", ["status"] = StatusJson() });
 

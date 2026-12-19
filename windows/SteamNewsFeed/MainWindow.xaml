@@ -8,6 +8,7 @@
                  WindowStartupLocation="CenterScreen"
                  ExtendsContentIntoTitleBar="True"
                  WindowBackdropType="Acrylic"
+                 Background="Transparent"
                  WindowCornerPreference="Round"
                  UseLayoutRounding="True"
                  TextOptions.TextFormattingMode="Display"

@@ -54,7 +54,7 @@ a:hover { text-decoration: underline; }
 .seg button.on { background: var(--ctlhover); color: var(--fg); font-weight: 600; }
 #status { flex: 1; min-width: 120px; text-align: right; color: var(--fg3); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #status.err { color: var(--danger); }
-#main { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 22px 60px; scroll-behavior: auto; }
+#main { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 22px 60px; scroll-behavior: auto; overflow-anchor: none; }
 #list { max-width: 760px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
 
 /* 一条 */
@@ -762,10 +762,18 @@ async function loadComments(key, more) {
   c.loading = false; paintComments(key);
   if (status.autoTr && !c.error) translateComments(key, true);
 }
+// 关闭了 #main 的浏览器自动滚动锚定（避免展开正文或正文内图片加载时把视口锚到底部「收起」按钮）；
+// 已经完全滚出屏幕顶部的旧卡片异步刷出评论或译文时，手动补齐高度差，保证当前正在看的内容不晃动。
+function keepScrollIfAbove(post, fn) {
+  const main = $('#main');
+  if (!post || post.getBoundingClientRect().bottom > main.getBoundingClientRect().top + 1) { fn(); return; }
+  const h = main.scrollHeight;
+  fn();
+  main.scrollTop += main.scrollHeight - h;
+}
 function paintComments(key) {
-  const it = items.get(key);
-  const box = document.querySelector(`.post[data-key="${CSS.escape(key)}"] .cmts`);
-  if (box && it) box.innerHTML = commentsInner(it);
+  const it = items.get(key), post = document.querySelector(`.post[data-key="${CSS.escape(key)}"]`), box = post && post.querySelector('.cmts');
+  if (box && it) keepScrollIfAbove(post, () => { box.innerHTML = commentsInner(it); });
 }
 const cmtObserver = new IntersectionObserver(entries => {
   for (const e of entries) if (e.isIntersecting) { cmtObserver.unobserve(e.target); loadComments(e.target.dataset.key); }
@@ -821,15 +829,17 @@ function splitTr(raw) {
 function paintTr(key) {
   const it = items.get(key), post = document.querySelector(`.post[data-key="${CSS.escape(key)}"]`);
   if (!it || !post) return;
-  const title = post.querySelector('.title'); if (title) title.textContent = trTitle(it);
-  const note = post.querySelector('.trnote'); if (note) { const n = trNote(it); note.innerHTML = n; note.hidden = !n; note.classList.toggle('err', !!(trState.get(key) || {}).error); note.classList.toggle('busy', !!(trState.get(key) || {}).busy); }
-  const sum = post.querySelector('.summary'); if (sum) sum.textContent = trSummary(it, summaryOf(it));
-  const btn = post.querySelector('.trb'); if (btn) { btn.classList.toggle('on', trShown(it)); btn.classList.toggle('busy', !!(trState.get(key) || {}).busy); }
-  const body = post.querySelector('.body');
-  if (body && !body.hidden) {
-    cancelAnimationFrame(paintTr.raf);
-    paintTr.raf = requestAnimationFrame(() => renderBody(post, it));
-  } else if (body) body.innerHTML = '';
+  keepScrollIfAbove(post, () => {
+    const title = post.querySelector('.title'); if (title) title.textContent = trTitle(it);
+    const note = post.querySelector('.trnote'); if (note) { const n = trNote(it); note.innerHTML = n; note.hidden = !n; note.classList.toggle('err', !!(trState.get(key) || {}).error); note.classList.toggle('busy', !!(trState.get(key) || {}).busy); }
+    const sum = post.querySelector('.summary'); if (sum) sum.textContent = trSummary(it, summaryOf(it));
+    const btn = post.querySelector('.trb'); if (btn) { btn.classList.toggle('on', trShown(it)); btn.classList.toggle('busy', !!(trState.get(key) || {}).busy); }
+    const body = post.querySelector('.body');
+    if (body && !body.hidden) {
+      cancelAnimationFrame(paintTr.raf);
+      paintTr.raf = requestAnimationFrame(() => keepScrollIfAbove(post, () => renderBody(post, it)));
+    } else if (body) body.innerHTML = '';
+  });
 }
 function queueTr(key, force) {
   const it = items.get(key); if (!it || !it.gid) return;
@@ -946,16 +956,23 @@ function loadDesc(post, it) {
 function toggleBody(post) {
   const it = items.get(post.dataset.key); if (!it || post.classList.contains('full')) return;
   const rel = it.kind === 'release';
-  const body = post.querySelector('.body'), btn = post.querySelector('button.tg span'), short = post.querySelector(rel ? '.desc' : '.summary');
+  const main = $('#main'), body = post.querySelector('.body'), btn = post.querySelector('button.tg span'), short = post.querySelector(rel ? '.desc' : '.summary');
   if (!body) return;
   if (body.hidden) {
+    const savedTop = main.scrollTop, mainRect = main.getBoundingClientRect();
+    if (document.activeElement && post.contains(document.activeElement)) document.activeElement.blur();
     if (!body.innerHTML) { if (rel) loadDesc(post, it); else renderBody(post, it); }
     body.hidden = false; if (short) short.hidden = true; post.classList.add('open');
     if (btn) btn.textContent = '收起';
+    main.scrollTop = savedTop;
+    // 正文从摘要原位往下展开；若展开藏起重复封面（leadimg）或摘要原本已滚出顶部，把正文开头对齐到可视区顶部，不跳到文章末尾
+    const bodyTop = body.getBoundingClientRect().top;
+    if (bodyTop < mainRect.top + 8) main.scrollTop += bodyTop - (mainRect.top + 12);
+    else if (bodyTop > mainRect.bottom - 60) main.scrollTop += bodyTop - (mainRect.bottom - 100);
   } else {
     body.hidden = true; if (short) short.hidden = false; post.classList.remove('open');
     if (btn) btn.textContent = rel ? '展开完整介绍' : '展开全文';
-    if (post.getBoundingClientRect().top < $('#main').getBoundingClientRect().top) post.scrollIntoView({ block: 'start' });
+    if (post.getBoundingClientRect().top < main.getBoundingClientRect().top) post.scrollIntoView({ block: 'start' });
   }
 }
 
@@ -1049,6 +1066,10 @@ function onEvent(d) {
 }
 
 // ---------- 点击 ----------
+// 点「展开全文」箭头按钮时不把焦点移到按钮上，避免按钮贴近底边时按下瞬间触发浏览器聚焦滚动
+document.addEventListener('mousedown', e => {
+  if (e.button === 0 && e.target.closest('button.tg') && (!window.getSelection() || window.getSelection().isCollapsed)) e.preventDefault();
+});
 document.addEventListener('click', async e => {
   const t = e.target;
   const wish = t.closest('[data-wish]');
@@ -1090,7 +1111,7 @@ document.addEventListener('click', async e => {
   // 点文章本身：展开 / 收起（展开后点正文、评论不收起，方便看和选字）
   const post = t.closest('.post.ev, .post.rel');
   if (!post || t.closest('button, video, .appcard, steam-app, .menu, .cmts, summary, details')) { if (!t.closest('[data-toggle]') || !post) return; }
-  if (String(window.getSelection() || '').trim()) return;
+  if (!t.closest('[data-toggle]') && String(window.getSelection() || '').trim()) return;
   if (post.classList.contains('open') && !t.closest('[data-toggle]') && t.closest('.body, .foot')) return;
   toggleBody(post);
 });

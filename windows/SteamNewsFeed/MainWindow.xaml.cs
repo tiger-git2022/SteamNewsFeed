@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -37,6 +38,42 @@ public partial class MainWindow : FluentWindow
 
 	private readonly DispatcherTimer _tintSave = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
 
+	/// <summary>缩放或分辨率刚切换完时 DWM 还在重建桌面合成表面，延迟再刷一次亚克力兜底。</summary>
+	private readonly DispatcherTimer _backdropTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
+
+	private bool _backdropRefreshQueued;
+
+	private bool _wasMinimized;
+
+	[StructLayout(LayoutKind.Sequential)]
+	private struct DwmMargins
+	{
+		public int Left, Right, Top, Bottom;
+	}
+
+	[DllImport("dwmapi.dll")]
+	private static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref DwmMargins margins);
+
+	[DllImport("dwmapi.dll")]
+	private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+	[DllImport("gdi32.dll")]
+	private static extern IntPtr CreateRectRgn(int x1, int y1, int x2, int y2);
+
+	[DllImport("gdi32.dll")]
+	private static extern bool DeleteObject(IntPtr hObject);
+
+	[DllImport("user32.dll")]
+	private static extern int GetWindowRgn(IntPtr hWnd, IntPtr hRgn);
+
+	[DllImport("user32.dll")]
+	private static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool bRedraw);
+
+	[DllImport("user32.dll")]
+	private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+
+	private const uint SwpFrameChangedFlags = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020 | 0x0200;
+
 	/// <summary>每分钟看一次要不要自动刷新。</summary>
 	private readonly DispatcherTimer _refreshTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
 
@@ -64,7 +101,11 @@ public partial class MainWindow : FluentWindow
 			_iconFrames = decoder.Frames.OrderBy(f => f.PixelWidth).ToArray();
 			Icon = decoder.Frames[0];
 			UpdateTitleIcon();
-			DpiChanged += delegate { UpdateTitleIcon(); };
+			DpiChanged += delegate
+			{
+				UpdateTitleIcon();
+				ScheduleBackdropRefresh();
+			};
 			Loaded += delegate { UpdateTitleIcon(); };
 		}
 		catch (Exception ex)
@@ -97,12 +138,19 @@ public partial class MainWindow : FluentWindow
 			_tintSave.Stop();
 			Store.SaveConfig();
 		};
+		_backdropTimer.Tick += delegate
+		{
+			_backdropTimer.Stop();
+			ReapplyBackdrop();
+		};
 		ApplicationThemeManager.Changed += OnThemeChanged;
 		Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
+		Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
 		Closed += delegate
 		{
 			ApplicationThemeManager.Changed -= OnThemeChanged;
 			Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+			Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
 		};
 		ApplyAppearance();
 		_ready = true;
@@ -110,6 +158,8 @@ public partial class MainWindow : FluentWindow
 
 		// 窗口还没显示（开机自启缩在托盘）也要有句柄：后台读 cookie、续期登录的隐藏浏览器挂在它下面
 		WebEnv.HostHwnd = new WindowInteropHelper(this).EnsureHandle();
+		HwndSource.FromHwnd(WebEnv.HostHwnd)?.AddHook(WndProc);
+		ReapplyBackdrop();
 		Feed.Changed += () => Dispatcher.BeginInvoke((Action)OnFeedChanged);
 		Feed.NewReleases += names => Dispatcher.BeginInvoke((Action)(() => NotifyReleases(names)));
 		Steam.AuthChanged += () => Dispatcher.BeginInvoke((Action)UpdateSide);
@@ -127,13 +177,30 @@ public partial class MainWindow : FluentWindow
 				_ = RefreshAsync();
 			}
 		};
-		Loaded += delegate { StartFeed(); };
-		// 最小化也算离开：记下「上次看到这里」
+		Loaded += delegate
+		{
+			StartFeed();
+			ScheduleBackdropRefresh();
+		};
+		IsVisibleChanged += delegate
+		{
+			if (IsVisible)
+			{
+				ScheduleBackdropRefresh();
+			}
+		};
+		// 最小化也算离开：记下「上次看到这里」；恢复出来时重新确认亚克力背景（最小化期间可能改过缩放或分辨率）
 		StateChanged += delegate
 		{
 			if (WindowState == WindowState.Minimized)
 			{
+				_wasMinimized = true;
 				_feed.PostAction("leave");
+			}
+			else if (_wasMinimized)
+			{
+				_wasMinimized = false;
+				ScheduleBackdropRefresh();
 			}
 		};
 		InitTray();
@@ -625,6 +692,108 @@ public partial class MainWindow : FluentWindow
 		// 它在壁纸、强调色变化时也会重新判断，偶尔会把深色系统判成浅色
 		ApplicationThemeManager.Apply(Program.WantDark() ? ApplicationTheme.Dark : ApplicationTheme.Light, backdrop, updateAccent: true);
 		WindowBackdropType = backdrop;
+		ReapplyBackdrop();
+		UpdateTint();
+	}
+
+	private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+	{
+		const int WM_SETTINGCHANGE = 0x001A;
+		const int WM_DISPLAYCHANGE = 0x007E;
+		const int WM_DPICHANGED = 0x02E0;
+		const int WM_THEMECHANGED = 0x031A;
+		const int WM_DWMCOMPOSITIONCHANGED = 0x031E;
+		const long SPI_SETWORKAREA = 0x002F;
+		const long SPI_SETLOGICALDPIOVERRIDE = 0x009F;
+
+		long wp = wParam.ToInt64();
+		if (msg == WM_DPICHANGED || msg == WM_DISPLAYCHANGE || msg == WM_DWMCOMPOSITIONCHANGED || msg == WM_THEMECHANGED
+			|| (msg == WM_SETTINGCHANGE && (wp == SPI_SETWORKAREA || wp == SPI_SETLOGICALDPIOVERRIDE)))
+		{
+			ScheduleBackdropRefresh();
+		}
+		return IntPtr.Zero;
+	}
+
+	private void OnDisplaySettingsChanged(object sender, EventArgs e)
+	{
+		Dispatcher.BeginInvoke((Action)ScheduleBackdropRefresh);
+	}
+
+	private void ScheduleBackdropRefresh()
+	{
+		if (!_ready || _exiting)
+		{
+			return;
+		}
+		if (!_backdropRefreshQueued)
+		{
+			_backdropRefreshQueued = true;
+			Dispatcher.BeginInvoke((Action)delegate
+			{
+				_backdropRefreshQueued = false;
+				ReapplyBackdrop();
+			}, DispatcherPriority.Loaded);
+		}
+		_backdropTimer.Stop();
+		_backdropTimer.Start();
+	}
+
+	/// <summary>
+	/// 改变屏幕缩放或分辨率后，DWM 内部的亚克力背景画刷与玻璃边框容易失效（但 DWM 属性值仍保持为 3，直接重写同值会被忽略）。
+	/// 这里保持窗口与渲染表面透明，先将系统背景切回 DWMSBT_NONE(1) 再重新套用并刷新非客户区，不经过实色白底，不会闪屏。
+	/// </summary>
+	private void ReapplyBackdrop()
+	{
+		if (_exiting)
+		{
+			return;
+		}
+		Config cfg = Store.Cfg;
+		WindowBackdropType backdrop = cfg.Backdrop == "mica" ? WindowBackdropType.Mica : (cfg.Backdrop == "none" ? WindowBackdropType.None : WindowBackdropType.Acrylic);
+		if (backdrop == WindowBackdropType.None || !WindowBackdrop.IsSupported(backdrop))
+		{
+			SetResourceReference(BackgroundProperty, "ApplicationBackgroundBrush");
+			return;
+		}
+		// 用本地属性固定为透明，防止系统资源刷新时 FluentWindow 默认样式里的实色 WindowBackground 重新生效
+		Background = Brushes.Transparent;
+		IntPtr hwnd = new WindowInteropHelper(this).Handle;
+		if (hwnd == IntPtr.Zero || !IsVisible || WindowState == WindowState.Minimized)
+		{
+			return;
+		}
+		HwndSource source = HwndSource.FromHwnd(hwnd);
+		if (source?.CompositionTarget != null)
+		{
+			source.CompositionTarget.BackgroundColor = Colors.Transparent;
+		}
+		// 清除分辨率切换期间可能出现的窗口裁剪区域（存在 HRGN 时 Win11 DWM 会关掉圆角和亚克力）
+		IntPtr rgn = CreateRectRgn(0, 0, 0, 0);
+		if (rgn != IntPtr.Zero)
+		{
+			int kind = GetWindowRgn(hwnd, rgn);
+			DeleteObject(rgn);
+			if (kind != 0)
+			{
+				SetWindowRgn(hwnd, IntPtr.Zero, true);
+			}
+		}
+		var chrome = System.Windows.Shell.WindowChrome.GetWindowChrome(this);
+		if (chrome != null && chrome.GlassFrameThickness != new Thickness(-1))
+		{
+			chrome.GlassFrameThickness = new Thickness(-1);
+		}
+		var margins = new DwmMargins { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+		DwmExtendFrameIntoClientArea(hwnd, ref margins);
+		int corner = 2; // DWMWCP_ROUND
+		DwmSetWindowAttribute(hwnd, 33, ref corner, sizeof(int));
+		int none = 1; // DWMSBT_NONE
+		DwmSetWindowAttribute(hwnd, 38, ref none, sizeof(int));
+		WindowBackdrop.ApplyBackdrop(hwnd, backdrop);
+		WindowBackdrop.RemoveTitlebarBackground(this);
+		SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, SwpFrameChangedFlags);
+		_feed.RefreshTransparency();
 		UpdateTint();
 	}
 
